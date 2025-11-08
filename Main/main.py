@@ -10,6 +10,8 @@ import argparse
 import numpy as np
 import yaml
 import rerun as rr
+import json
+from datetime import datetime
 
 
 def opencv_matrix_constructor(loader, node):
@@ -130,7 +132,14 @@ def parse_args(init, opt):
 
 def main(opt):
     print(f"[Info] Starting new Rerun viewer...")
-    rr.init("ZED Tracking & Mapping", spawn=True)
+    rr.init("ZED Tracking & Mapping")
+    # rr.init("ZED Tracking & Mapping")
+    # rr.serve_web()
+    
+    if opt.enable_image_logging:
+        print("[Info] Image logging ENABLED (will consume more memory)")
+    else:
+        print("[Info] Image logging DISABLED (memory optimized for point clouds)")
     
     # 初始化相机参数
     init_params = sl.InitParameters(
@@ -202,6 +211,16 @@ def main(opt):
     frame_count = 0
     camera_trajectory = []  # 用于累积相机轨迹
     
+    # 统计信息
+    stats = {
+        'start_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'frame_pointcloud_counts': [],  # 每帧的点云数
+        'camera_trajectory_points': [],  # 相机轨迹点
+        'total_frames': 0,
+        'total_pointcloud_count': 0,
+        'average_pointcloud_per_frame': 0.0
+    }
+    
     try:
         while True:
             if zed.grab(runtime) == sl.ERROR_CODE.SUCCESS:
@@ -210,8 +229,8 @@ def main(opt):
                 img_data = image.get_data()[:, :, :3]
                 img_rgb = img_data[:, :, ::-1].copy()
                 
-                # 记录时间
-                rr.set_time_sequence("frame", frame_count)
+                # 记录时间（使用新的 API）
+                rr.set_time("frame", sequence=frame_count)
                 
                 # 获取相机位姿
                 tracking_state = zed.get_position(camera_pose, sl.REFERENCE_FRAME.WORLD)
@@ -232,19 +251,26 @@ def main(opt):
                     # 累积轨迹点
                     camera_trajectory.append(translation.copy())
                     
-                    # 记录相机轨迹（使用 LineStrips3D）
+                    # 保存相机轨迹点用于统计
+                    stats['camera_trajectory_points'].append(translation.tolist())
+                    
+                    # 记录相机轨迹(使用 LineStrips3D)
                     if len(camera_trajectory) > 1:
                         rr.log("world/camera_trajectory", 
                                rr.LineStrips3D([camera_trajectory], colors=[[0, 255, 0]]))
                     
                     # 记录相机位姿
                     rr.log("world/camera", rr.Transform3D(translation=translation, mat3x3=rotation_corrected))
-                    rr.log("world/camera/image", rr.Pinhole(
-                        image_from_camera=[[fx, 0, cx], [0, fy, cy], [0, 0, 1]],
-                        width=width,
-                        height=height
-                    ))
-                    rr.log("world/camera/image", rr.Image(img_rgb))
+                    
+                    # 图像记录：使用 timeless=False 并减少记录频率以节省内存
+                    # 只记录关键帧图像（每30帧记录一次）
+                    if opt.enable_image_logging and frame_count % 30 == 0:
+                        rr.log("world/camera/image", rr.Pinhole(
+                            image_from_camera=[[fx, 0, cx], [0, fy, cy], [0, 0, 1]],
+                            width=width,
+                            height=height
+                        ))
+                        rr.log("world/camera/image", rr.Image(img_rgb))
                     
                     # 每10帧提取一次点云
                     if frame_count % 10 == 0:
@@ -259,8 +285,9 @@ def main(opt):
                             all_vertices = []
                             all_colors = []
                             
+                            # 遍历所有点云块，不仅仅是更新的块
                             for chunk in fused_pc.chunks:
-                                if chunk.has_been_updated and len(chunk.vertices) > 0:
+                                if len(chunk.vertices) > 0:
                                     vertices = chunk.vertices[:, :3]
                                     all_vertices.append(vertices)
                                     
@@ -282,11 +309,23 @@ def main(opt):
                                 num_points = len(vertices_all)
                                 step = max(1, num_points // 50000)
                                 
+                                # 保存统计信息
+                                stats['frame_pointcloud_counts'].append({
+                                    'frame': frame_count,
+                                    'pointcloud_count': num_points
+                                })
+                                
+                                # 点云数据:正常记录,Rerun 会优先保留点云,在内存不足时丢弃图像
                                 rr.log("world/point_cloud",
                                        rr.Points3D(vertices_all[::step], colors=colors_all[::step]))
                                 
-                                if frame_count % 100 == 0:
-                                    print(f"[Info] Frame {frame_count}: Point cloud size = {num_points}")
+                                print(f"[Info] Frame {frame_count}: Point cloud size = {num_points}")
+                            else:
+                                stats['frame_pointcloud_counts'].append({
+                                    'frame': frame_count,
+                                    'pointcloud_count': 0
+                                })
+                                print(f"[Info] Frame {frame_count}: No point cloud data yet")
                 
                 frame_count += 1
                 
@@ -297,6 +336,34 @@ def main(opt):
         print("\n[Info] Stopping...")
     
     finally:
+        # 计算统计信息
+        stats['end_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        stats['total_frames'] = frame_count
+        
+        # 计算总点云数(最后一帧的点云数)
+        if len(stats['frame_pointcloud_counts']) > 0:
+            stats['total_pointcloud_count'] = stats['frame_pointcloud_counts'][-1]['pointcloud_count']
+            
+            # 计算平均每帧点云数
+            stats['average_pointcloud_per_frame'] = stats['total_pointcloud_count'] / stats['total_frames']
+        
+        # 保存统计信息到JSON文件
+        stats_filename = f"stats_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        with open(stats_filename, 'w', encoding='utf-8') as f:
+            json.dump(stats, f, indent=4, ensure_ascii=False)
+        print(f"\n[Info] Statistics saved to: {stats_filename}")
+        
+        # 打印统计摘要
+        print("\n" + "="*50)
+        print("运行统计摘要")
+        print("="*50)
+        print(f"总帧数: {stats['total_frames']}")
+        print(f"总点云数: {stats['total_pointcloud_count']:,}")
+        print(f"平均每帧点云数: {stats['average_pointcloud_per_frame']:,.2f}")
+        print(f"相机轨迹点数: {len(stats['camera_trajectory_points'])}")
+        print(f"记录点云的帧数: {len([x for x in stats['frame_pointcloud_counts'] if x['pointcloud_count'] > 0])}")
+        print("="*50)
+        
         # 保存点云
         if opt.save_pointcloud:
             print("\n[Info] Saving point cloud...")
@@ -346,16 +413,13 @@ if __name__ == "__main__":
         help='保存到.rrd文件而不是实时显示 (例如: recording.rrd)'
     )
     
+    parser.add_argument(
+        '--enable_image_logging',
+        action='store_true',
+        default=True,
+        help='启用图像记录（会占用大量内存，默认禁用以优先保留点云）'
+    )
+    
+    
     opt = parser.parse_args()
     main(opt)
-
-# 使用示例:
-# 方法1 (启动新的Rerun查看器):
-# python combined_tracking_mapping_rerun.py --input_svo_file ../2/ZEDX_SN41045583.svo2 --custom_calib_file "../stereo_calibration盱眙第二次.yml"
-#
-# 方法2 (连接到已存在的实例):
-# python combined_tracking_mapping_rerun.py --input_svo_file ../2/ZEDX_SN41045583.svo2 --custom_calib_file "../stereo_calibration盱眙第二次.yml" --connect_existing
-#
-# 方法3 (保存到文件):
-# python combined_tracking_mapping_rerun.py --input_svo_file ../2/ZEDX_SN41045583.svo2 --custom_calib_file "../stereo_calibration盱眙第二次.yml" --save_rrd recording.rrd
-# 然后使用: rerun recording.rrd
